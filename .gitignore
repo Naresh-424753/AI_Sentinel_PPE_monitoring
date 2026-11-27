@@ -18,3 +18,6 @@ backend/incidents/
 backend/clips/
 backend/training_frames/
 backend/reports/
+
+backend/.report_state.json
+backend/training_frames/
