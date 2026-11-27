@@ -9,7 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from backend import camera_watch, config, db, report_scheduler, sla
+from backend import camera_watch, config, db, privacy, report_scheduler, sla
 from backend.auth_routes import router as auth_router
 from backend.detector import manager
 from backend.events import bus
@@ -18,6 +18,7 @@ from backend.routes_cameras import router as cameras_router
 from backend.routes_extras import router as extras_router
 from backend.routes_incidents import router as incidents_router
 from backend.routes_notifications import router as notifications_router
+from backend.routes_privacy import router as privacy_router
 from backend.routes_push import router as push_router
 from backend.routes_reports import router as reports_router
 from backend.routes_stats import router as stats_router
@@ -34,6 +35,7 @@ async def lifespan(app):
     sla.start()
     camera_watch.start()
     report_scheduler.start()
+    privacy.start()
     if config.DISABLE_DETECTION:
         print("Detection disabled (DISABLE_DETECTION=true) - API only")
     else:
@@ -67,6 +69,7 @@ app.include_router(notifications_router)
 app.include_router(reports_router)
 app.include_router(push_router)
 app.include_router(extras_router)
+app.include_router(privacy_router)
 
 
 # ---- the built dashboard (frontend/dist), so one address serves the app AND the API ----

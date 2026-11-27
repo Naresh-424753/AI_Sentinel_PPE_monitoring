@@ -19,6 +19,7 @@ export default function Dashboard() {
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const [rep, setRep] = useState(null);   // repeat offenders for the selected period
+  const [ai, setAi] = useState(null);     // AI quality: false alarm rate and inference time
 
   // Data that depends on the selected period: reloads on every 7 / 14 / 30 click.
   useEffect(() => {
@@ -36,6 +37,14 @@ export default function Dashboard() {
     api("/api/repeat-offenders", { params: { days, min_count: 3 } })
       .then((r) => { if (alive) setRep(r); })
       .catch(() => { if (alive) setRep(null); });
+    return () => { alive = false; };
+  }, [days, tick]);
+
+  useEffect(() => {
+    let alive = true;
+    api("/api/ai/metrics", { params: { days } })
+      .then((r) => { if (alive) setAi(r); })
+      .catch(() => { if (alive) setAi(null); });
     return () => { alive = false; };
   }, [days, tick]);
 
@@ -186,6 +195,46 @@ export default function Dashboard() {
           </table>
         </section>
       </div>
+
+      {ai && (
+        <section className="panel" style={{ marginBottom: 16 }}>
+          <h3>AI quality, last {ai.days} days</h3>
+          <div className="grid" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", marginBottom: 10 }}>
+            <div>
+              <div style={{ font: "700 32px var(--display)" }}>{ai.precision != null ? `${(ai.precision * 100).toFixed(0)}%` : "-"}</div>
+              <div className="hint">Precision (alerts that were real)</div>
+            </div>
+            <div>
+              <div style={{ font: "700 32px var(--display)" }}>{ai.false_alarm_rate != null ? `${(ai.false_alarm_rate * 100).toFixed(0)}%` : "-"}</div>
+              <div className="hint">False alarm rate</div>
+            </div>
+            <div>
+              <div style={{ font: "700 32px var(--display)" }}>{ai.inference.avg_ms != null ? `${ai.inference.avg_ms} ms` : "-"}</div>
+              <div className="hint">{ai.inference.detection_enabled ? `Inference per frame${ai.inference.p95_ms != null ? `, slowest 5%: ${ai.inference.p95_ms} ms` : ""}` : "Detection is switched off on this server"}</div>
+            </div>
+            <div>
+              <div style={{ font: "700 32px var(--display)" }}>{ai.auto_resolved}</div>
+              <div className="hint">Closed by the AI itself</div>
+            </div>
+          </div>
+          <p className="hint">
+            Based on {ai.reviewed} incident{ai.reviewed === 1 ? "" : "s"} a person has judged ({ai.confirmed} real, {ai.false_alarms} marked False alarm).
+            {" "}{ai.awaiting_review} still wait for a decision. Missed violations cannot be measured from this data.
+            {" "}Fire and smoke model: {ai.fire_model.configured ? `on (${ai.fire_model.file})` : "off (no weights file found)"}.
+          </p>
+          {ai.by_type.some((t) => t.reviewed > 0) && (
+            <table>
+              <thead><tr><th>Type</th><th style={{ textAlign: "right" }}>Judged</th><th style={{ textAlign: "right" }}>Precision</th></tr></thead>
+              <tbody>
+                {ai.by_type.filter((t) => t.reviewed > 0).map((t) => (
+                  <tr key={t.name}><td>{pretty(t.name)}</td><td style={{ textAlign: "right" }}>{t.reviewed}</td>
+                    <td style={{ textAlign: "right" }}><b>{(t.precision * 100).toFixed(0)}%</b></td></tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </section>
+      )}
 
       <section className="panel" style={{ marginBottom: 16 }}>
         <h3>Repeat offenders, last {days} days</h3>

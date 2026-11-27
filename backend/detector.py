@@ -12,7 +12,7 @@ from datetime import datetime, timedelta
 import cv2
 import numpy as np
 
-from backend import ai_review, alerts, config, db
+from backend import ai_review, alerts, config, db, privacy
 from backend.events import bus
 from backend.services import incident_service
 
@@ -21,6 +21,19 @@ GRACE_SECONDS = 5.0   # a violation that disappears for longer than this is forg
 # Restricted zone: a person whose feet are inside the polygon drawn for the camera is an intruder.
 ZONE_VIOLATION = "restricted_zone"
 PERSON_NAMES = {"person", "worker", "human"}
+
+# Fire / smoke come from a second, separate YOLO model (config.FIRE_MODEL_PATH).
+HAZARD_NAMES = ("fire", "smoke")
+
+
+def hazard_kind(raw_name):
+    """Map any class name of the fire model ('Fire', 'flame', 'Smoke'...) to 'fire' / 'smoke', else None."""
+    n = str(raw_name).lower()
+    if "smoke" in n:
+        return "smoke"
+    if "fire" in n or "flame" in n:
+        return "fire"
+    return None
 
 
 def parse_zone(text):
@@ -55,9 +68,12 @@ def _write_clip(frames, filename, code):
     raw = os.path.join(config.CLIPS_DIR, "raw_" + filename)
     out = os.path.join(config.CLIPS_DIR, filename)
     writer = cv2.VideoWriter(raw, cv2.VideoWriter_fourcc(*"mp4v"), 10, (w, h))
+    blur = privacy.blur_enabled()
     for jpg in frames:
         img = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
         if img is not None:
+            if blur:
+                privacy.blur_faces(img, force=True)
             writer.write(img)
     writer.release()
     exe = _ffmpeg()
@@ -97,6 +113,12 @@ class CameraWorker(threading.Thread):
         self.required = {x.strip().lower() for x in (cam.get("required_ppe") or "").split(",") if x.strip()}
         self.zone = parse_zone(cam.get("restricted_zone"))
         self.last_raw = None   # newest clean frame, used by the zone editor
+        self.fire_model = None
+        self.fire_status = "off"     # off | ready | error
+        self.hazard_dets = []        # last fire/smoke result, reused on frames where the fire model is skipped
+        self.fire_tick = 0
+        self.infer_samples = deque(maxlen=200)   # milliseconds per PPE inference
+        self.fire_samples = deque(maxlen=200)    # milliseconds per fire-model inference
 
     # ------------------------------------------------------------------ lifecycle
     def stop(self):
@@ -113,11 +135,27 @@ class CameraWorker(threading.Thread):
                     f.write("\n".join(str(self.model.names[i]) for i in sorted(self.model.names)))
             except Exception:
                 pass
+            self._load_fire_model()
             return True
         except Exception as e:
             self.status, self.error = "model_error", str(e)
             print(f"[{self.cam['name']}] model error: {e}")
             return False
+
+    def _load_fire_model(self):
+        """Optional. A missing or broken fire model never stops PPE detection."""
+        if not config.FIRE_ENABLED or not config.FIRE_MODEL_PATH:
+            return
+        try:
+            if not os.path.exists(config.FIRE_MODEL_PATH):
+                print(f"[{self.cam['name']}] fire model not found ({config.FIRE_MODEL_PATH}) - fire/smoke detection is off")
+                return
+            from ultralytics import YOLO
+            self.fire_model = YOLO(config.FIRE_MODEL_PATH)
+            self.fire_status = "ready"
+        except Exception as e:
+            self.fire_status = "error"
+            print(f"[{self.cam['name']}] fire model error: {e}")
 
     def _open(self):
         src = str(self.cam["source"]).strip()
@@ -204,6 +242,7 @@ class CameraWorker(threading.Thread):
     def _infer(self, frame):
         kw = dict(conf=config.CONFIDENCE_THRESHOLD, imgsz=config.IMAGE_SIZE, verbose=False)
         res = None
+        t0 = time.perf_counter()
         if self.use_track:
             try:
                 res = self.model.track(frame, persist=True, tracker=config.TRACKER, **kw)[0]
@@ -212,6 +251,7 @@ class CameraWorker(threading.Thread):
                 self.use_track = False
         if res is None:
             res = self.model.predict(frame, **kw)[0]
+        self.infer_samples.append((time.perf_counter() - t0) * 1000.0)
 
         dets = []
         boxes = res.boxes
@@ -223,7 +263,46 @@ class CameraWorker(threading.Thread):
             dets.append({"name": name, "cid": int(box.cls[0]), "conf": float(box.conf[0]), "box": (x1, y1, x2, y2),
                          "tid": ids[i] if ids else None, "violation": violation})
         dets.extend(self._zone_intrusions(dets, frame.shape))
+        dets.extend(self._hazards(frame))
         return dets
+
+    # ------------------------------------------------------------------ fire / smoke
+    def _hazards(self, frame):
+        """Fire and smoke from the second model. Runs on every FIRE_EVERY_N-th inference; in between the last
+        result is reused and marked 'stale' so it does not count as a new confirmation frame."""
+        if self.fire_model is None:
+            return []
+        self.fire_tick += 1
+        if self.fire_tick % config.FIRE_EVERY_N != 0:
+            return [dict(d, stale=True) for d in self.hazard_dets]
+        found = []
+        try:
+            t0 = time.perf_counter()
+            res = self.fire_model.predict(frame, conf=config.FIRE_CONFIDENCE, imgsz=config.IMAGE_SIZE, verbose=False)[0]
+            self.fire_samples.append((time.perf_counter() - t0) * 1000.0)
+            for box in res.boxes:
+                kind = hazard_kind(self.fire_model.names[int(box.cls[0])])
+                if not kind:
+                    continue
+                x1, y1, x2, y2 = map(int, box.xyxy[0])
+                found.append({"name": kind, "cid": -1, "conf": float(box.conf[0]), "box": (x1, y1, x2, y2),
+                              "tid": None, "violation": True, "hazard": True})
+        except Exception as e:
+            print(f"[{self.cam['name']}] fire model failed: {e}")
+            self.fire_status = "error"
+            self.fire_model = None
+        self.hazard_dets = found
+        return found
+
+    def metrics(self):
+        def stats(samples):
+            v = sorted(samples)
+            if not v:
+                return {"avg_ms": None, "p95_ms": None, "samples": 0}
+            return {"avg_ms": round(sum(v) / len(v), 1), "p95_ms": round(v[min(len(v) - 1, int(len(v) * 0.95))], 1),
+                    "samples": len(v)}
+        return {"ppe": stats(self.infer_samples), "fire": stats(self.fire_samples), "fire_model": self.fire_status,
+                "fps": self.fps}
 
     # ------------------------------------------------------------------ restricted zone
     def _zone_pixels(self, shape):
@@ -255,18 +334,21 @@ class CameraWorker(threading.Thread):
             if key in seen:
                 continue
             seen.add(key)
+            if d.get("stale"):
+                continue                       # reused fire/smoke result: keeps the state alive, adds no frame
             st = self.state.setdefault(key, {"first": now, "streak": 0, "reports": 0, "last_report": 0.0, "conf": 0.0})
             st["streak"] += 1
             st["last"] = now
             st["last_box"] = d["box"]
             st["conf"] = max(st["conf"], d["conf"])
-            if d.get("zone"):
+            if d.get("zone") or d.get("hazard"):
                 st["no_auto"] = True           # the AI never closes a restricted-zone incident: a person decides
             st["gone_since"] = None            # it is back: cancel any pending AI decision
             st["ok_hits"] = st["miss_hits"] = 0
-            if st["streak"] < config.REQUIRED_FRAMES:
+            hazard = bool(d.get("hazard"))
+            if st["streak"] < (config.FIRE_REQUIRED_FRAMES if hazard else config.REQUIRED_FRAMES):
                 continue
-            interval = 0 if st["reports"] == 0 else config.INCIDENT_COOLDOWN
+            interval = 0 if st["reports"] == 0 else (config.FIRE_COOLDOWN if hazard else config.INCIDENT_COOLDOWN)
             if now - st["last_report"] >= interval and now - self.class_last.get(d["name"], 0) >= config.MIN_GAP_SECONDS:
                 self._report(key, st, annotated, now, raw, dets)
         for key in list(self.state):
@@ -316,11 +398,15 @@ class CameraWorker(threading.Thread):
                                            track_id=None if tid == -1 else tid,
                                            duration_sec=duration, ongoing=ongoing)
             filename = f"{code}_{datetime.now():%Y%m%d_%H%M%S}.jpg"
-            cv2.imwrite(os.path.join(config.INCIDENTS_DIR, filename), annotated)
+            saved = annotated.copy() if privacy.blur_enabled() else annotated
+            privacy.blur_faces(saved)
+            cv2.imwrite(os.path.join(config.INCIDENTS_DIR, filename), saved)
             db.update_incident_fields(code, screenshot=filename)
             inc["screenshot"] = filename
             if name == ZONE_VIOLATION:
                 self._describe_intrusion(inc, code)
+            elif name in HAZARD_NAMES:
+                self._describe_hazard(inc, code, name)
         except Exception as e:
             print(f"[{self.cam['name']}] could not save incident: {e}")
             return
@@ -358,17 +444,35 @@ class CameraWorker(threading.Thread):
             db.update_incident_fields(code, **fields)
             inc.update(fields)
 
+    def _describe_hazard(self, inc, code, kind):
+        """Fire = CRITICAL, smoke = at least HIGH. Always sent to a human: the AI never closes a fire by itself."""
+        floor = "CRITICAL" if kind == "fire" else "HIGH"
+        sevs = incident_service.SEVERITIES
+        fields = {"description": ("Fire" if kind == "fire" else "Smoke") + " detected by the fire/smoke camera model."
+                  + (" Check the area on site immediately." if kind == "fire" else " It may be a fire starting - check on site.")}
+        if inc.get("severity") not in sevs or sevs.index(inc["severity"]) < sevs.index(floor):
+            fields["severity"] = floor
+            sla = getattr(config, "SLA_MINUTES", {}).get(floor, 60)
+            fields["due_at"] = (datetime.now() + timedelta(minutes=int(sla))).strftime("%Y-%m-%d %H:%M:%S")
+        db.update_incident_fields(code, **fields)
+        inc.update(fields)
+        ai_review.needs_review(code, f"The AI saw {kind}, but only a person on site can confirm it (steam, dust, sun glare or "
+                                     f"a welding flash can look the same). Check the place, then press False alarm or Mark resolved.")
+
     def _save_training_frame(self, code, raw, dets):
         """Raw (un-annotated) frame + what the model predicted, in YOLO label format.
         If the incident is later marked 'False alarm', these are the files to correct and retrain on."""
         try:
             h, w = raw.shape[:2]
+            if privacy.blur_enabled():
+                raw = raw.copy()
+                privacy.blur_faces(raw)
             cv2.imwrite(os.path.join(config.TRAINING_DIR, f"{code}.jpg"), raw, [cv2.IMWRITE_JPEG_QUALITY, 92])
             clamp = lambda v: min(max(v, 0.0), 1.0)
             lines = []
             for d in dets:
-                if d.get("zone"):
-                    continue                    # not a model prediction, just a rule: no label for it
+                if d.get("zone") or d.get("hazard"):
+                    continue                    # not a PPE-model prediction, just a rule: no label for it
                 x1, y1, x2, y2 = d["box"]
                 lines.append(f"{d['cid']} {clamp((x1 + x2) / 2 / w):.6f} {clamp((y1 + y2) / 2 / h):.6f} "
                              f"{clamp((x2 - x1) / w):.6f} {clamp((y2 - y1) / h):.6f}")
@@ -381,6 +485,7 @@ class CameraWorker(threading.Thread):
     def _annotate(self, frame, dets):
         img = frame.copy()
         any_violation = False
+        any_hazard = False
         if self.zone:
             poly = self._zone_pixels(img.shape)
             tint = img.copy()
@@ -391,14 +496,15 @@ class CameraWorker(threading.Thread):
                         cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
         for d in dets:
             x1, y1, x2, y2 = d["box"]
-            color = (0, 0, 255) if d["violation"] else (0, 200, 0)
-            any_violation = any_violation or d["violation"]
+            color = (0, 140, 255) if d.get("hazard") else (0, 0, 255) if d["violation"] else (0, 200, 0)
+            any_violation = any_violation or (d["violation"] and not d.get("hazard"))
+            any_hazard = any_hazard or bool(d.get("hazard"))
             cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
             label = f"{d['name']} {d['conf']:.2f}" + (f" #{d['tid']}" if d["tid"] is not None else "")
             cv2.putText(img, label, (x1, max(y1 - 8, 18)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 2)
-        status = "PPE VIOLATION" if any_violation else "SAFE"
+        status = "FIRE / SMOKE" if any_hazard else "PPE VIOLATION" if any_violation else "SAFE"
         cv2.putText(img, f"{self.cam['name']}  |  {status}", (16, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8,
-                    (0, 0, 255) if any_violation else (0, 200, 0), 2)
+                    (0, 140, 255) if any_hazard else (0, 0, 255) if any_violation else (0, 200, 0), 2)
         cv2.putText(img, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), (16, img.shape[0] - 14),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1)
         return img
@@ -471,7 +577,15 @@ class DetectorManager:
             return {"status": "disabled", "fps": 0, "error": ""}
         if not w:
             return {"status": "stopped", "fps": 0, "error": ""}
-        return {"status": w.status, "fps": w.fps, "error": w.error}
+        return {"status": w.status, "fps": w.fps, "error": w.error, "infer_ms": w.metrics()["ppe"]["avg_ms"]}
+
+    def metrics(self):
+        """Live inference timing of every running camera worker."""
+        cams = []
+        for cid, w in list(self.workers.items()):
+            m = w.metrics()
+            cams.append({"camera_id": cid, "camera": w.cam.get("name"), "status": w.status, **m})
+        return {"detection_enabled": not config.DISABLE_DETECTION, "cameras": cams}
 
 
 manager = DetectorManager()

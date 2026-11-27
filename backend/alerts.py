@@ -1,12 +1,12 @@
 """Outgoing alerts: Telegram, e-mail, WhatsApp (Twilio) and a generic webhook, plus e-mail to one person.
 Each channel is optional - it is used only when configured in .env."""
+import json
 import os
 import smtplib
 import threading
 import time
-from email.message import EmailMessage
 
-from backend import config
+from backend import config, mailer
 from backend.services.incident_service import SEVERITIES, pretty
 
 
@@ -34,21 +34,11 @@ def _shot(inc):
 def channels_status():
     return {
         "telegram": bool(config.TELEGRAM_BOT_TOKEN and config.TELEGRAM_CHAT_ID),
-        "email": bool(config.SMTP_EMAIL and config.SMTP_PASSWORD and config.ALERT_EMAILS),
+        "email": bool(mailer.configured() and config.ALERT_EMAILS),
         "whatsapp": bool(config.TWILIO_SID and config.TWILIO_TOKEN and config.TWILIO_WHATSAPP_FROM and config.WHATSAPP_TO),
         "webhook": bool(config.ALERT_WEBHOOK_URL),
         "min_severity": config.ALERT_MIN_SEVERITY,
     }
-
-
-def _smtp():
-    if config.SMTP_PORT == 465:
-        server = smtplib.SMTP_SSL(config.SMTP_HOST, config.SMTP_PORT, timeout=20)
-    else:
-        server = smtplib.SMTP(config.SMTP_HOST, config.SMTP_PORT, timeout=20)
-        server.starttls()
-    server.login(config.SMTP_EMAIL, config.SMTP_PASSWORD)
-    return server
 
 
 def _telegram(inc):
@@ -64,18 +54,14 @@ def _telegram(inc):
 
 
 def _email(inc):
-    msg = EmailMessage()
-    msg["Subject"] = inc.get("_subject") or \
+    subject = inc.get("_subject") or \
         f"[AI Sentinel] {inc.get('severity')} - {pretty(inc['violation'])} ({inc['incident_id']})"
-    msg["From"] = config.SMTP_EMAIL
-    msg["To"] = ", ".join(config.ALERT_EMAILS)
-    msg.set_content(_text(inc))
+    attachments = []
     shot = _shot(inc)
     if shot:
         with open(shot, "rb") as f:
-            msg.add_attachment(f.read(), maintype="image", subtype="jpeg", filename=os.path.basename(shot))
-    with _smtp() as server:
-        server.send_message(msg)
+            attachments.append((os.path.basename(shot), f.read(), "image/jpeg"))
+    mailer.send(config.ALERT_EMAILS, subject, _text(inc), attachments)
 
 
 def _whatsapp(inc):
@@ -94,21 +80,46 @@ def _webhook(inc):
     requests.post(config.ALERT_WEBHOOK_URL, json={"event": "incident", "incident": payload, "text": _text(inc)}, timeout=15)
 
 
-def _send_all(inc, force=False):
-    if not force and _rank(inc.get("severity")) < _rank(config.ALERT_MIN_SEVERITY):
+def _record(inc, channels, note=""):
+    """Save what happened to this incident's alert (shown in the incident window). Escalation re-sends
+    (they carry their own text) and the test button are not recorded."""
+    code = str(inc.get("incident_id") or "")
+    if inc.get("_text") or not code or code.startswith("TEST"):
         return
     try:
+        from backend import db
+        from backend.events import bus
+        db.update_incident_fields(code, notify_status=json.dumps(
+            {"at": time.strftime("%Y-%m-%d %H:%M:%S"), "note": note, "channels": channels}))
+        bus.publish({"type": "incident_updated", "incident_id": code})
+    except Exception as e:
+        print("could not save alert status:", e)
+
+
+def _send_all(inc, force=False):
+    if not force and _rank(inc.get("severity")) < _rank(config.ALERT_MIN_SEVERITY):
+        _record(inc, {}, f"Not sent: severity is below the minimum ({config.ALERT_MIN_SEVERITY}).")
+        return
+    result = {}
+    try:
         from backend import push
-        push.push_incident(inc)           # phones / browsers that turned on push alerts
+        n = push.push_incident(inc)       # phones / browsers that turned on push alerts
+        result["push"] = {"ok": True, "detail": f"{n} device(s)"} if n else {"ok": None, "detail": "no device subscribed"}
     except Exception as e:
         print(f"alert via push failed: {e}")
+        result["push"] = {"ok": False, "detail": str(e)[:160]}
     st = channels_status()
     for name, fn in (("telegram", _telegram), ("email", _email), ("whatsapp", _whatsapp), ("webhook", _webhook)):
         if st[name]:
             try:
                 fn(inc)
+                result[name] = {"ok": True, "detail": "sent"}
             except Exception as e:
                 print(f"alert via {name} failed: {e}")
+                result[name] = {"ok": False, "detail": str(e)[:160]}
+        else:
+            result[name] = {"ok": None, "detail": "not configured"}
+    _record(inc, result)
 
 
 def dispatch(inc, force=False):
@@ -121,6 +132,7 @@ def dispatch(inc, force=False):
             from backend import mute
             if mute.is_muted(inc.get("severity")):
                 print(f"alert for {inc.get('incident_id')} not sent: quiet hours")
+                _record(inc, {}, "Not sent: quiet hours were active (Admin > Quiet hours).")
                 return
         except Exception as e:
             print("quiet-hour check failed, sending the alert:", e)
@@ -128,16 +140,10 @@ def dispatch(inc, force=False):
 
 
 def _send_one(to_email, subject, body):
-    """Send one e-mail. A temporary refusal (SMTP 4xx, e.g. Gmail 'Try again later') is retried twice."""
-    msg = EmailMessage()
-    msg["Subject"] = subject
-    msg["From"] = config.SMTP_EMAIL
-    msg["To"] = to_email
-    msg.set_content(body)
+    """Send one e-mail. A temporary SMTP refusal (4xx, e.g. Gmail 'Try again later') is retried twice."""
     for attempt in range(3):
         try:
-            with _smtp() as server:
-                server.send_message(msg)
+            mailer.send(to_email, subject, body)
             return True
         except smtplib.SMTPResponseException as e:
             if 400 <= e.smtp_code < 500 and attempt < 2:
@@ -153,24 +159,16 @@ def _send_one(to_email, subject, body):
 
 def email_user(to_email, subject, body):
     """E-mail one person (assignment, reply, escalation). Silently skipped when SMTP is not configured."""
-    if not (config.SMTP_EMAIL and config.SMTP_PASSWORD and to_email):
+    if not (mailer.configured() and to_email):
         return
     threading.Thread(target=_send_one, args=(to_email, subject, body), daemon=True).start()
 
 
 def send_email_with_attachment(to_list, subject, body, filename, data, mime="application/pdf"):
     """Synchronous (the caller wants to know if it failed). Used for scheduled reports."""
-    if not (config.SMTP_EMAIL and config.SMTP_PASSWORD):
-        raise RuntimeError("E-mail is not configured (set SMTP_EMAIL and SMTP_PASSWORD in .env)")
-    msg = EmailMessage()
-    msg["Subject"] = subject
-    msg["From"] = config.SMTP_EMAIL
-    msg["To"] = ", ".join(to_list)
-    msg.set_content(body)
-    maintype, subtype = mime.split("/")
-    msg.add_attachment(data, maintype=maintype, subtype=subtype, filename=filename)
-    with _smtp() as server:
-        server.send_message(msg)
+    if not mailer.configured():
+        raise RuntimeError("E-mail is not configured (set BREVO_API_KEY + MAIL_FROM, or SMTP_EMAIL + SMTP_PASSWORD)")
+    mailer.send(to_list, subject, body, [(filename, data, mime)])
 
 
 def send_test():

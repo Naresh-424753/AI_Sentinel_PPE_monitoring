@@ -129,13 +129,14 @@ NEW_INCIDENT_COLUMNS = {
     "assigned_by": "TEXT",
     "ai_review": "TEXT",      # AUTO_RESOLVED | NEEDS_REVIEW | LOW_CONFIDENCE | REOPENED
     "ai_note": "TEXT",
+    "notify_status": "TEXT",  # JSON: what happened to the alert on each channel
 }
 
 # Only these columns may be changed through update_incident_fields()
 ALLOWED_INCIDENT_FIELDS = {
     "status", "severity", "camera_id", "camera_name", "zone", "track_id", "duration_sec",
     "description", "assigned_to", "resolution_notes", "resolved_at", "clip", "screenshot",
-    "due_at", "overdue_alerted", "assigned_by", "ai_review", "ai_note",
+    "due_at", "overdue_alerted", "assigned_by", "ai_review", "ai_note", "notify_status",
 }
 
 

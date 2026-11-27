@@ -6,6 +6,43 @@ import { useLive } from "../live.jsx";
 import { Empty, Modal, STATUS_LABEL, Sev, Status, fmtTime, pretty } from "../ui.jsx";
 
 const PAGE = 25;
+
+const CH_LABEL = { push: "Phone push", telegram: "Telegram", email: "E-mail", whatsapp: "WhatsApp", webhook: "Webhook" };
+
+function parseNotify(text) {
+  try { return text ? JSON.parse(text) : null; } catch { return null; }
+}
+
+// What happened to the alert: sent / failed / not configured, per channel.
+function AlertDelivery({ value }) {
+  const n = parseNotify(value);
+  if (!n) return <div className="hint" style={{ marginBottom: 14 }}>Alert delivery: no record (older incident, or the alert has not gone out yet).</div>;
+  const rows = Object.entries(n.channels || {});
+  const mark = (ok) => (ok === true ? ["Sent", "#1E9A62"] : ok === false ? ["Failed", "#D62839"] : ["Not used", "#6B7C85"]);
+  return (
+    <div style={{ margin: "0 0 14px" }}>
+      <b style={{ fontSize: 14 }}>Alert delivery</b>
+      {n.note && <div className="hint">{n.note}</div>}
+      {rows.length > 0 && (
+        <table style={{ marginTop: 4 }}>
+          <tbody>
+            {rows.map(([k, v]) => {
+              const [label, color] = mark(v.ok);
+              return (
+                <tr key={k}>
+                  <td>{CH_LABEL[k] || k}</td>
+                  <td><b style={{ color }}>{label}</b></td>
+                  <td className="hint">{v.detail}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      )}
+      <div className="hint">{fmtTime(n.at)}</div>
+    </div>
+  );
+}
 const EMPTY = { q: "", status: "", severity: "", violation: "", camera_id: "", date_from: "", date_to: "", assigned_to: "", overdue: "", review: "" };
 
 function AiTag({ value }) {
@@ -118,6 +155,8 @@ function Detail({ inc, onClose, onSaved }) {
             {!staff && (<><dt>Assigned to</dt><dd>{inc.assigned_to || "-"}</dd></>)}
             {inc.resolved_at && (<><dt>Closed</dt><dd>{fmtTime(inc.resolved_at)}</dd></>)}
           </dl>
+
+          <AlertDelivery value={inc.notify_status} />
 
           <div className="right" style={{ justifyContent: "flex-start", margin: "0 0 14px" }}>
             <a className="btnlink" href={tokenUrl(`/api/incidents/${encodeURIComponent(inc.incident_id)}/report.html`)} target="_blank" rel="noreferrer">View / print report</a>
@@ -334,7 +373,7 @@ export default function Incidents() {
           </select>
           <select aria-label="Violation" value={f.violation} onChange={set("violation")}>
             <option value="">Any violation</option>
-            {["no_helmet", "no_goggle", "no_gloves", "no_boots", "no_vest", "no_mask", "no_harness", "restricted_zone"].map((v) => <option key={v} value={v}>{pretty(v)}</option>)}
+            {["no_helmet", "no_goggle", "no_gloves", "no_boots", "no_vest", "no_mask", "no_harness", "restricted_zone", "fire", "smoke"].map((v) => <option key={v} value={v}>{pretty(v)}</option>)}
           </select>
           <select aria-label="Camera" value={f.camera_id} onChange={set("camera_id")}>
             <option value="">Any camera</option>

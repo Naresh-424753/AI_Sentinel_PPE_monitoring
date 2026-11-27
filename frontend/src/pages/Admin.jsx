@@ -239,13 +239,71 @@ function Training() {
   );
 }
 
+function Privacy() {
+  const [s, setS] = useState(null);
+  const [msg, setMsg] = useState({ ok: true, text: "" });
+  const [busy, setBusy] = useState(false);
+  useEffect(() => { api("/api/settings/privacy").then(setS).catch((e) => setMsg({ ok: false, text: e.message })); }, []);
+  if (!s) return msg.text ? <div className="err">{msg.text}</div> : null;
+
+  async function save() {
+    setBusy(true); setMsg({ ok: true, text: "" });
+    try {
+      const r = await api("/api/settings/privacy", { method: "PUT", body: { blur_faces: !!s.blur_faces, retention_days: Number(s.retention_days) || 0 } });
+      setS(r); setMsg({ ok: true, text: "Saved." });
+    } catch (e) { setMsg({ ok: false, text: e.message }); }
+    setBusy(false);
+  }
+  async function purge(dry) {
+    if (!dry && !window.confirm(`Delete every screenshot, clip and retraining frame older than ${s.retention_days} days? This cannot be undone.`)) return;
+    setBusy(true); setMsg({ ok: true, text: "" });
+    try {
+      const r = await api("/api/privacy/purge", { method: "POST", body: { dry_run: dry } });
+      const mb = (r.bytes / 1048576).toFixed(1);
+      setMsg({ ok: true, text: dry ? `Would delete ${r.files} files (${mb} MB).` : `Deleted ${r.files} files (${mb} MB).` });
+      if (!dry) api("/api/settings/privacy").then(setS).catch(() => {});
+    } catch (e) { setMsg({ ok: false, text: e.message }); }
+    setBusy(false);
+  }
+
+  const row = { display: "flex", gap: 8, alignItems: "center", color: "inherit", fontSize: 14, margin: 0 };
+  return (
+    <>
+      <label style={{ ...row, marginBottom: 6 }}>
+        <input type="checkbox" style={{ width: "auto" }} checked={!!s.blur_faces} onChange={(e) => setS({ ...s, blur_faces: e.target.checked })} />
+        Blur faces in saved screenshots, video clips and retraining frames
+      </label>
+      <p className="hint" style={{ marginBottom: 16 }}>
+        The live view is not changed. Blurring is automatic and can miss small, far away, turned or masked faces, so it reduces risk but is not a guarantee.
+      </p>
+
+      <label htmlFor="ret">Delete pictures and videos older than (days, 0 = keep forever)</label>
+      <input id="ret" type="number" min="0" max="3650" style={{ width: 140 }} value={s.retention_days}
+        onChange={(e) => setS({ ...s, retention_days: e.target.value })} />
+      <p className="hint">
+        Only the files are deleted. The incident record, counts and reports stay. Incidents that are still Open or Assigned keep their files.
+        Runs automatically once a day.
+      </p>
+      {s.last_purge && <p className="hint">Last clean-up: {fmtTime(s.last_purge.at)}, {s.last_purge.files} files deleted.</p>}
+
+      {msg.text && <div className={msg.ok ? "hint" : "err"} style={{ margin: "8px 0" }}>{msg.text}</div>}
+      <div className="right" style={{ justifyContent: "flex-start", marginTop: 8 }}>
+        <button type="button" disabled={busy} onClick={save}>Save</button>
+        <button type="button" className="ghost" disabled={busy || !(Number(s.retention_days) > 0)} onClick={() => purge(true)}>Preview clean-up</button>
+        <button type="button" className="ghost" disabled={busy || !(Number(s.retention_days) > 0)} onClick={() => purge(false)}>Delete old files now</button>
+      </div>
+      <p className="hint">Save first, then preview or delete: those buttons use the saved number of days.</p>
+    </>
+  );
+}
+
 export default function Admin() {
   const [tab, setTab] = useState("users");
   return (
     <>
       <div className="pagehead"><div><h1>Admin</h1><p>People, activity history and alert channels.</p></div></div>
       <div className="tabs">
-        {[["users", "Users"], ["audit", "Activity log"], ["alerts", "Alerts"], ["quiet", "Quiet hours"], ["reports", "Reports"], ["training", "Retraining"]].map(([k, l]) => (
+        {[["users", "Users"], ["audit", "Activity log"], ["alerts", "Alerts"], ["quiet", "Quiet hours"], ["privacy", "Privacy"], ["reports", "Reports"], ["training", "Retraining"]].map(([k, l]) => (
           <button key={k} className={tab === k ? "on" : ""} onClick={() => setTab(k)}>{l}</button>
         ))}
       </div>
@@ -254,6 +312,7 @@ export default function Admin() {
         {tab === "audit" && <Audit />}
         {tab === "alerts" && <Alerts />}
         {tab === "quiet" && <QuietHours />}
+        {tab === "privacy" && <Privacy />}
         {tab === "reports" && <Reports />}
         {tab === "training" && <Training />}
       </section>

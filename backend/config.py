@@ -152,3 +152,25 @@ AUTO_RESOLVE = env_bool("AUTO_RESOLVE", True)                       # AI may clo
 AUTO_RESOLVE_CONFIRM_SECONDS = env_float("AUTO_RESOLVE_CONFIRM_SECONDS", 8)  # compliance must be seen this long
 AUTO_RESOLVE_MIN_CONF = env_float("AUTO_RESOLVE_MIN_CONF", 0.5)     # min confidence of the 'wearing PPE' detection
 REVIEW_CONFIDENCE = env_float("REVIEW_CONFIDENCE", 0.5)             # below this the AI says "I am not sure" and a human decides
+
+# ---------------- fire / smoke detection (separate YOLO model) ----------------
+# Put your fire+smoke weights at models/fire.pt (or set FIRE_MODEL_PATH). Missing file = feature is simply off.
+def _resolve_fire_model():
+    explicit = env_str("FIRE_MODEL_PATH")
+    if explicit and not os.path.isabs(explicit):
+        explicit = os.path.join(ROOT_DIR, explicit)
+    for c in (explicit, os.path.join(ROOT_DIR, "models", "fire.pt"), os.path.join(ROOT_DIR, "fire.pt")):
+        if c and os.path.exists(c):
+            return c
+    return explicit or ""
+
+
+FIRE_MODEL_PATH = _resolve_fire_model()
+FIRE_ENABLED = env_bool("FIRE_ENABLED", True)
+FIRE_CONFIDENCE = env_float("FIRE_CONFIDENCE", 0.45)
+FIRE_REQUIRED_FRAMES = max(1, env_int("FIRE_REQUIRED_FRAMES", 3))   # consecutive fire/smoke detections to confirm
+FIRE_EVERY_N = max(1, env_int("FIRE_EVERY_N", 1))                   # run the fire model on every Nth PPE inference (saves CPU)
+FIRE_COOLDOWN = env_float("FIRE_COOLDOWN", 60)                      # re-report a fire that is still burning
+
+# ---------------- privacy ----------------
+PRIVACY_PURGE_CHECK_SECONDS = env_int("PRIVACY_PURGE_CHECK_SECONDS", 3600)   # how often the retention job wakes up

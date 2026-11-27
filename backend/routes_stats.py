@@ -1,4 +1,5 @@
 """Dashboard statistics and analytics."""
+import os
 from datetime import date, datetime, timedelta
 from typing import Optional
 
@@ -36,7 +37,7 @@ def stats(user=Depends(get_current_user)):
                                      "AND ai_review IN ('NEEDS_REVIEW','LOW_CONFIDENCE')"),
         "auto_resolved": _count(conn, "SELECT COUNT(*) FROM incidents WHERE ai_review='AUTO_RESOLVED'"),
     }
-    for v in ("no_helmet", "no_gloves", "no_goggle", "no_boots"):
+    for v in ("no_helmet", "no_gloves", "no_goggle", "no_boots", "fire", "smoke"):
         out[v] = _count(conn, "SELECT COUNT(*) FROM incidents WHERE violation=?", (v,))
     conn.close()
     return out
@@ -111,3 +112,53 @@ def safety_score(hours: int = 24, user=Depends(get_current_user)):
     label = incident_service.score_label(score)
     return {"safety_score": score, "status": label, "label": label, "window_hours": hours,
             "total_violations": total, "by_severity": sev}
+
+
+HUMAN_OK = "status IN ('ASSIGNED','RESOLVED') AND COALESCE(ai_review,'') != 'AUTO_RESOLVED'"
+
+
+def _precision(conn, extra="", params=()):
+    """Human verdicts only: 'False alarm' = wrong, assigned / resolved by a person = the detection was right.
+    Incidents the AI closed by itself are not counted (the AI must not mark its own homework)."""
+    fp = _count(conn, f"SELECT COUNT(*) FROM incidents WHERE status='FALSE_POSITIVE' {extra}", params)
+    ok = _count(conn, f"SELECT COUNT(*) FROM incidents WHERE {HUMAN_OK} {extra}", params)
+    n = fp + ok
+    return {"confirmed": ok, "false_alarms": fp, "reviewed": n,
+            "precision": round(ok / n, 4) if n else None, "false_alarm_rate": round(fp / n, 4) if n else None}
+
+
+@router.get("/api/ai/metrics")
+def ai_metrics(days: int = 30, user=Depends(get_current_user)):
+    """Detection quality from human review + live inference speed. Recall (missed violations) cannot be
+    measured from this data: it needs a labelled test set."""
+    from backend import config
+    from backend.detector import manager
+    days = max(1, min(days, 365))
+    since = (date.today() - timedelta(days=days - 1)).isoformat()
+    conn = get_db()
+    extra, params = f"AND {VALID_TS} AND timestamp >= ?", (since,)
+    total = _count(conn, f"SELECT COUNT(*) FROM incidents WHERE 1=1 {extra}", params)
+    out = {"days": days, "total_incidents": total, **_precision(conn, extra, params),
+           "auto_resolved": _count(conn, f"SELECT COUNT(*) FROM incidents WHERE ai_review='AUTO_RESOLVED' {extra}", params),
+           "awaiting_review": _count(conn, f"SELECT COUNT(*) FROM incidents WHERE status IN ('OPEN','ASSIGNED') "
+                                            f"AND ai_review IN ('NEEDS_REVIEW','LOW_CONFIDENCE') {extra}", params)}
+    out["by_type"] = []
+    for r in conn.execute(f"SELECT violation k, COUNT(*) c FROM incidents WHERE 1=1 {extra} GROUP BY k ORDER BY c DESC", params).fetchall():
+        out["by_type"].append({"name": r["k"], "total": r["c"],
+                               **_precision(conn, extra + " AND violation=?", (*params, r["k"]))})
+    conn.close()
+    live = manager.metrics()
+    times = [c["ppe"]["avg_ms"] for c in live["cameras"] if c["ppe"]["avg_ms"] is not None]
+    p95 = [c["ppe"]["p95_ms"] for c in live["cameras"] if c["ppe"]["p95_ms"] is not None]
+    fire = [c["fire"]["avg_ms"] for c in live["cameras"] if c["fire"]["avg_ms"] is not None]
+    out["inference"] = {
+        "detection_enabled": live["detection_enabled"],
+        "avg_ms": round(sum(times) / len(times), 1) if times else None,
+        "p95_ms": max(p95) if p95 else None,
+        "fire_avg_ms": round(sum(fire) / len(fire), 1) if fire else None,
+        "cameras": live["cameras"],
+    }
+    out["fire_model"] = {"configured": bool(config.FIRE_ENABLED and config.FIRE_MODEL_PATH
+                                            and os.path.exists(config.FIRE_MODEL_PATH)),
+                         "file": os.path.basename(config.FIRE_MODEL_PATH or "")}
+    return out
