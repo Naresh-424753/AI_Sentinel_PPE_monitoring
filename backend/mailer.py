@@ -68,15 +68,32 @@ def _smtp(to_list, subject, body, attachments):
         server.send_message(msg)
 
 
+def _dev_print():
+    return os.getenv("DEV_PRINT_EMAIL", "").strip().lower() in ("1", "true", "yes")
+
+
 def send(to, subject, body, attachments=None):
     """Send one message. `to` is an address or a list. `attachments` is a list of (filename, bytes, mime).
-    Raises when it fails, so the caller can decide what to do."""
+    Raises when it fails, so the caller can decide what to do.
+
+    Local testing: with DEV_PRINT_EMAIL=true in .env, a mail that cannot be sent is printed in the terminal instead
+    (so the password-reset OTP can still be read) and no error is raised. Never use this on a real server."""
     to_list = [to] if isinstance(to, str) else [t for t in to if t]
     if not to_list:
         raise ValueError("no recipient")
-    if not configured():
-        raise RuntimeError("E-mail is not configured (set BREVO_API_KEY + MAIL_FROM, or SMTP_EMAIL + SMTP_PASSWORD)")
-    if _key():
-        _brevo(to_list, subject, body, attachments)
-    else:
-        _smtp(to_list, subject, body, attachments)
+    try:
+        if not configured():
+            raise RuntimeError("E-mail is not configured (set BREVO_API_KEY + MAIL_FROM, or SMTP_EMAIL + SMTP_PASSWORD)")
+        if _key():
+            _brevo(to_list, subject, body, attachments)
+        else:
+            _smtp(to_list, subject, body, attachments)
+    except Exception as e:
+        if not _dev_print():
+            raise
+        print("\n" + "=" * 50)
+        print("DEV MODE: e-mail could not be sent (" + type(e).__name__ + "). It is shown here instead.")
+        print("To:", ", ".join(to_list))
+        print("Subject:", subject)
+        print(body)
+        print("=" * 50 + "\n")

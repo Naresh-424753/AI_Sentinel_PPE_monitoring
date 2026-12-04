@@ -21,3 +21,9 @@ backend/reports/
 
 backend/.report_state.json
 backend/training_frames/
+
+.env
+*.db
+.venv/
+node_modules/
+frontend/dist/

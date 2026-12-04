@@ -120,6 +120,28 @@ def update_camera(cam_id: int, body: CameraBody, user=Depends(require_role("ADMI
     return _public(db.get_camera(cam_id))
 
 
+class PowerBody(BaseModel):
+    on: bool
+
+
+@router.post("/api/cameras/{cam_id}/power")
+def camera_power(cam_id: int, body: PowerBody, user=Depends(require_role("ADMIN"))):
+    """Switch one camera ON or OFF without editing it. OFF stops detection and the live feed for that camera."""
+    cam = db.get_camera(cam_id)
+    if not cam:
+        raise HTTPException(404, "Camera not found")
+    conn = db.get_db()
+    conn.execute("UPDATE cameras SET enabled=? WHERE id=?", (1 if body.on else 0, cam_id))
+    conn.commit()
+    conn.close()
+    if body.on:
+        manager.restart_camera(cam_id)
+    else:
+        manager.stop_camera(cam_id)
+    db.log_audit(user["email"], "CAMERA_ON" if body.on else "CAMERA_OFF", "camera", cam_id, cam["name"])
+    return _public(db.get_camera(cam_id))
+
+
 @router.delete("/api/cameras/{cam_id}")
 def delete_camera(cam_id: int, user=Depends(require_role("ADMIN"))):
     cam = db.get_camera(cam_id)

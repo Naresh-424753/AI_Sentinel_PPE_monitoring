@@ -82,6 +82,10 @@ export default function Cameras() {
     if (!window.confirm(`Remove camera "${c.name}"? Past incidents are kept.`)) return;
     try { await api(`/api/cameras/${c.id}`, { method: "DELETE" }); load(); } catch (ex) { setErr(ex.message); }
   }
+  async function power(c, on) {
+    if (!on && !window.confirm(`Switch OFF camera "${c.name}"? It will not be monitored until you switch it on again.`)) return;
+    try { setErr(""); await api(`/api/cameras/${c.id}/power`, { method: "POST", body: { on } }); load(); } catch (ex) { setErr(ex.message); }
+  }
   const set = (k) => (e) => setEdit({ ...edit, [k]: e.target.value });
 
   return (
@@ -110,6 +114,9 @@ export default function Cameras() {
               <div className="right" style={{ justifyContent: "flex-start" }}>
                 <button disabled={c.status !== "online"} onClick={() => setLive(c)}>Live view</button>
                 <button className="ghost" onClick={() => nav(`/incidents?camera_id=${c.id}`)}>Incidents</button>
+                {can("ADMIN") && (c.enabled
+                  ? <button className="ghost" onClick={() => power(c, false)}>Turn OFF</button>
+                  : <button className="hivis" onClick={() => power(c, true)}>Turn ON</button>)}
                 {can("ADMIN") && <button className="ghost" onClick={() => openEdit(c)}>Edit</button>}
                 {can("ADMIN") && <button className="ghost" onClick={() => remove(c)}>Remove</button>}
               </div>

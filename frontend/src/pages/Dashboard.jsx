@@ -3,12 +3,15 @@ import { Link } from "react-router-dom";
 import { Area, AreaChart, Bar, BarChart, CartesianGrid, Cell, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { api, tokenUrl } from "../api.js";
 import { useLive } from "../live.jsx";
+import { useAuth } from "../auth.jsx";
 import { Empty, Sev, Status, fmtTime, pretty } from "../ui.jsx";
 
 const TYPE_COLORS = ["#D62839", "#F08A00", "#2F6B8F", "#1E9A62", "#6B7C85", "#12222B"];
 
 export default function Dashboard() {
   const { tick } = useLive();
+  const { can } = useAuth();
+  const [busy, setBusy] = useState(false);
   const [days, setDays] = useState(14);
   const [an, setAn] = useState(null);
   const [score, setScore] = useState(null);
@@ -67,6 +70,18 @@ export default function Dashboard() {
   }, [tick]);
 
   const cam = cams.find((c) => c.id === camId);
+
+  // Switch the selected camera ON or OFF straight from the dashboard.
+  async function power(on) {
+    if (!cam) return;
+    if (!on && !window.confirm(`Switch OFF camera "${cam.name}"? It will not be monitored until you switch it on again.`)) return;
+    setBusy(true); setError("");
+    try {
+      const updated = await api(`/api/cameras/${cam.id}/power`, { method: "POST", body: { on } });
+      setCams((list) => list.map((c) => (c.id === updated.id ? { ...c, ...updated } : c)));
+    } catch (ex) { setError(ex.message); }
+    setBusy(false);
+  }
   const streamSrc = useMemo(() => (camId && cam && cam.status === "online" ? tokenUrl(`/api/cameras/${camId}/stream`) : null), [camId, cam && cam.status]);
   const scoreColor = !score ? "#12222B" : score.safety_score >= 90 ? "#1E9A62" : score.safety_score >= 75 ? "#2F6B8F" : score.safety_score >= 50 ? "#F08A00" : "#D62839";
   const active = stats ? stats.open_incidents + stats.assigned_incidents : 0;
@@ -107,6 +122,14 @@ export default function Dashboard() {
               </div>
             )}
           </div>
+          {cam && can("ADMIN") && (
+            <div className="right" style={{ justifyContent: "space-between", marginTop: 10, alignItems: "center" }}>
+              <span className="hint">{cam.name}: {cam.enabled ? pretty(cam.status) : "Switched off"}</span>
+              {cam.enabled
+                ? <button className="ghost" disabled={busy} onClick={() => power(false)}>Turn camera OFF</button>
+                : <button className="hivis" disabled={busy} onClick={() => power(true)}>Turn camera ON</button>}
+            </div>
+          )}
         </section>
 
         <section className="panel score">
