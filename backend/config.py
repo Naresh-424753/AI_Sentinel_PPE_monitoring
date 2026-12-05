@@ -37,6 +37,15 @@ def env_list(name):
 
 
 # ---------------- paths ----------------
+# MongoDB Atlas keeps a safe copy of the database (see backend/mongo_sync.py). Empty = off.
+SUPER_ADMIN_EMAILS = [x.lower() for x in env_list("SUPER_ADMIN_EMAILS")]
+ADMIN_EMAILS = [x.lower() for x in env_list("ADMIN_EMAILS")]
+
+MONGODB_URI = env_str("MONGODB_URI")
+MONGODB_DB = env_str("MONGODB_DB", "ai_sentinel")
+MONGO_SYNC_SECONDS = env_int("MONGO_SYNC_SECONDS", 30)
+MONGO_RESTORE = env_str("MONGO_RESTORE", "if_missing")
+
 DB_PATH = env_str("DB_PATH") or os.path.join(BACKEND_DIR, "ai_sentinel.db")
 INCIDENTS_DIR = os.path.join(BACKEND_DIR, "incidents")
 CLIPS_DIR = os.path.join(BACKEND_DIR, "clips")

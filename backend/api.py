@@ -9,7 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from backend import camera_watch, config, db, privacy, report_scheduler, sla
+from backend import bootstrap_admins, camera_watch, config, db, mongo_sync, privacy, report_scheduler, sla
 from backend.auth_routes import router as auth_router
 from backend.detector import manager
 from backend.events import bus
@@ -29,8 +29,13 @@ async def lifespan(app):
     print("==========================================")
     print("        AI SENTINEL STARTING")
     print("==========================================")
+    mongo_sync.restore()          # bring the saved database back from MongoDB (if any) BEFORE it is opened
+    mongo_sync.restore()
     db.init_db()
     db.seed_default_camera()
+    mongo_sync.start()
+    bootstrap_admins.start()
+    mongo_sync.start()
     bus.loop = asyncio.get_running_loop()
     sla.start()
     camera_watch.start()
@@ -44,6 +49,7 @@ async def lifespan(app):
     print("API:  http://127.0.0.1:8000   Docs: http://127.0.0.1:8000/docs")
     yield
     manager.stop_all()
+    mongo_sync.stop()
 
 
 app = FastAPI(title="AI Sentinel API", description="Real-time PPE monitoring backend", version="2.0", lifespan=lifespan)
