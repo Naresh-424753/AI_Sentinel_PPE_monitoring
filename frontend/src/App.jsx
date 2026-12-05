@@ -4,6 +4,7 @@ import { useAuth } from "./auth.jsx";
 import { LiveProvider, useLive } from "./live.jsx";
 import Bell from "./Bell.jsx";
 import PushToggle from "./PushToggle.jsx";
+import InstallApp from "./InstallApp.jsx";
 import { SEV_COLOR } from "./ui.jsx";
 import Login from "./pages/Login.jsx";
 import Dashboard from "./pages/Dashboard.jsx";
@@ -50,6 +51,7 @@ function Shell() {
           <div className="row">
             <Bell />
             <PushToggle />
+            <InstallApp />
             <button className="ghost" onClick={() => setMuted(!muted)}>{muted ? "Sound off" : "Sound on"}</button>
             <button className="ghost" onClick={logout}>Log out</button>
           </div>
